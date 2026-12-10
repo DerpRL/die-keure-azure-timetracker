@@ -9,14 +9,14 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
-use tauri::LogicalPosition;
-#[cfg(not(target_os = "macos"))]
-use tauri::PhysicalPosition;
 use tauri::{
     AppHandle, Emitter, Manager, Monitor, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
     WindowEvent,
 };
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, LogicalSize};
+#[cfg(not(target_os = "macos"))]
+use tauri::{PhysicalPosition, PhysicalSize};
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_positioner::{Position as Anchor, WindowExt as _};
 use tauri_plugin_window_state::{AppHandleExt as _, StateFlags};
@@ -48,6 +48,12 @@ const PANEL_GAP: f64 = 12.0;
 /// Logical distance the panel keeps from the left and right work-area edges.
 const PANEL_MARGIN: f64 = 8.0;
 
+/// Logical size of the main window when `tauri.conf.json` has none.
+const MAIN_FALLBACK_SIZE: (f64, f64) = (1200.0, 820.0);
+/// How far the main window's content may exceed a work area and still count as fitting it, in
+/// points (pixels on Windows): rounding, and window borders that reach past the work area.
+const MAIN_FRAME_SLACK: f64 = 16.0;
+
 /// A tray click right after the panel hid itself on losing focus is the click that took the
 /// focus away (Windows moves focus to the taskbar on mouse down): it closes, not reopens.
 const CLICK_AFTER_BLUR: Duration = Duration::from_millis(400);
@@ -73,8 +79,13 @@ struct PanelFlags {
 }
 
 /// One-time window setup after the windows from `tauri.conf.json` exist.
+///
+/// The window-state plugin has asked for the main window's saved frame by now. Where the change
+/// is synchronous (Windows) it is checked here; on macOS tao applies it later, and the
+/// `Resized` / `Moved` events in [`on_window_event`] check it then.
 pub fn prepare(app: &AppHandle) -> Result<(), ShellError> {
     native::float_on_all_spaces(&window(app, PANEL)?)?;
+    fit_main_or_log(app);
     Ok(())
 }
 
@@ -181,6 +192,8 @@ pub fn show_main(app: &AppHandle, page: Option<&str>) -> Result<(), ShellError> 
     if main.is_minimized()? {
         main.unminimize()?;
     }
+    // A screen may have been disconnected since launch.
+    fit_main_or_log(app);
     main.show()?;
     main.set_focus()?;
     if let Some(page) = page {
@@ -193,6 +206,90 @@ pub fn show_main_or_log(app: &AppHandle, page: Option<&str>) {
     if let Err(error) = show_main(app, page) {
         tracing::warn!(%error, "could not show the main window");
     }
+}
+
+/// Puts the main window back at its configured size, centred on the primary screen, when its
+/// frame cannot be shown: larger than every screen, or on none of them.
+///
+/// The window-state plugin saves and restores physical pixels. On macOS tao converts those with
+/// the scale factor of the screen the window is on at that moment, so a frame saved on a 2x
+/// screen can come back twice as large on a 1x one, and the next save keeps it. Over a few
+/// rounds a 2560×1410 window grew to 81920×45120 points (32×); WebKit then needed tens of
+/// gigabytes for the hidden page, and terminated and reloaded it every 30 seconds. Checking
+/// whenever the frame changes resets such a frame as soon as it is applied, before the plugin
+/// can save it again.
+fn fit_main_to_screens(app: &AppHandle) -> Result<(), ShellError> {
+    let main = window(app, MAIN)?;
+    // Windows moves a minimized window far outside every screen.
+    if main.is_minimized()? {
+        return Ok(());
+    }
+    let monitors = app.available_monitors()?;
+    let areas: Vec<PxRect> = monitors.iter().map(shared_work_area).collect();
+    if areas.is_empty() || frame_fits(shared_frame(&main)?, &areas, MAIN_FRAME_SLACK) {
+        return Ok(());
+    }
+    let Some(primary) = app.primary_monitor()?.or_else(|| monitors.into_iter().next()) else {
+        return Ok(());
+    };
+    let size = main_default_size(app);
+    tracing::warn!(frame = ?shared_frame(&main)?, "main window frame fits no screen; reset it");
+    #[cfg(target_os = "macos")]
+    {
+        let (x, y) = centred_origin(size, shared_work_area(&primary));
+        main.set_size(LogicalSize::new(size.0, size.1))?;
+        main.set_position(LogicalPosition::new(x, y))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scale = primary.scale_factor();
+        let size = (size.0 * scale, size.1 * scale);
+        let (x, y) = centred_origin(size, shared_work_area(&primary));
+        main.set_size(PhysicalSize::new(size.0.round() as u32, size.1.round() as u32))?;
+        main.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))?;
+    }
+    Ok(())
+}
+
+fn fit_main_or_log(app: &AppHandle) {
+    if let Err(error) = fit_main_to_screens(app) {
+        tracing::warn!(%error, "could not check the main window frame");
+    }
+}
+
+fn main_default_size(app: &AppHandle) -> (f64, f64) {
+    app.config()
+        .app
+        .windows
+        .iter()
+        .find(|config| config.label == MAIN)
+        .map_or(MAIN_FALLBACK_SIZE, |config| (config.width, config.height))
+}
+
+/// A monitor's work area in the coordinate space all screens share: points on macOS, where each
+/// screen reports physical pixels of its own scale factor; physical pixels on Windows.
+fn shared_work_area(monitor: &Monitor) -> PxRect {
+    #[cfg(target_os = "macos")]
+    return in_points(work_area(monitor), monitor.scale_factor());
+    #[cfg(not(target_os = "macos"))]
+    return work_area(monitor);
+}
+
+/// The window's position and content size in the space of [`shared_work_area`]. The content
+/// size, so a maximized Windows window (whose borders reach past the work area) still fits.
+fn shared_frame(window: &WebviewWindow) -> Result<PxRect, ShellError> {
+    let position = window.outer_position()?;
+    let size = window.inner_size()?;
+    let frame = PxRect {
+        x: f64::from(position.x),
+        y: f64::from(position.y),
+        w: f64::from(size.width),
+        h: f64::from(size.height),
+    };
+    #[cfg(target_os = "macos")]
+    return Ok(in_points(frame, window.scale_factor()?));
+    #[cfg(not(target_os = "macos"))]
+    return Ok(frame);
 }
 
 pub fn validate_page(page: &str) -> Result<String, ShellError> {
@@ -261,6 +358,8 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                 tracing::warn!(%error, "could not save the main window frame");
             }
         }
+        // Also how the frame restored by the window-state plugin arrives on macOS.
+        (MAIN, WindowEvent::Resized(_) | WindowEvent::Moved(_)) => fit_main_or_log(app),
         (PANEL, WindowEvent::CloseRequested { api, .. }) => {
             api.prevent_close();
             log_hide(hide_panel(app));
@@ -470,6 +569,33 @@ pub(crate) fn corner_origin(size: (f64, f64), work: PxRect, margin: f64, top: bo
     (clamp(x, work.x, work.x + work.w - width), clamp(y, work.y, work.y + work.h - height))
 }
 
+/// Whether a window `frame` can be shown: no larger than one of the work `areas` (plus `slack`)
+/// and overlapping at least one of them. All values in one coordinate space.
+pub(crate) fn frame_fits(frame: PxRect, areas: &[PxRect], slack: f64) -> bool {
+    let small_enough =
+        areas.iter().any(|area| frame.w <= area.w + slack && frame.h <= area.h + slack);
+    let on_screen = areas.iter().any(|area| {
+        overlap(frame.x, frame.w, area.x, area.w) > 0.0
+            && overlap(frame.y, frame.h, area.y, area.h) > 0.0
+    });
+    small_enough && on_screen
+}
+
+/// Length of the overlap of two segments given by start and length.
+fn overlap(start: f64, length: f64, other_start: f64, other_length: f64) -> f64 {
+    (start + length).min(other_start + other_length) - start.max(other_start)
+}
+
+/// Top-left corner for a window of `size` centred in `work`; a larger window sticks to the
+/// top-left edge.
+pub(crate) fn centred_origin(size: (f64, f64), work: PxRect) -> (f64, f64) {
+    let (width, height) = size;
+    (
+        clamp((work.x + (work.w - width) / 2.0).round(), work.x, work.x + work.w - width),
+        clamp((work.y + (work.h - height) / 2.0).round(), work.y, work.y + work.h - height),
+    )
+}
+
 /// Like `f64::clamp`, but a window larger than the area sticks to the start edge instead of
 /// panicking.
 fn clamp(value: f64, low: f64, high: f64) -> f64 {
@@ -550,6 +676,61 @@ mod tests {
         // A primary screen left of the origin (negative coordinates) keeps its own corner.
         let left = in_points(PxRect { x: -3840.0, y: 50.0, w: 3840.0, h: 2110.0 }, 2.0);
         assert_eq!(corner_origin(MINI_SIZE, left, MINI_MARGIN, false), (-276.0, 992.0));
+    }
+
+    /// The screens that grew the main window, in points: a 2560×1440 monitor at 1x, a 1728×1117
+    /// MacBook at 2x to its right and a 1920×1080 monitor at 1x to its left.
+    fn three_screens() -> [PxRect; 3] {
+        [
+            in_points(PxRect { x: 0.0, y: 30.0, w: 2560.0, h: 1410.0 }, 1.0),
+            in_points(PxRect { x: 5120.0, y: 364.0, w: 3456.0, h: 2160.0 }, 2.0),
+            in_points(PxRect { x: -1920.0, y: 198.0, w: 1920.0, h: 1050.0 }, 1.0),
+        ]
+    }
+
+    #[test]
+    fn a_grown_main_window_fits_no_screen() {
+        let grown = PxRect { x: 5120.0, y: 422.0, w: 81920.0, h: 45120.0 };
+        assert!(!frame_fits(grown, &three_screens(), MAIN_FRAME_SLACK));
+    }
+
+    #[test]
+    fn a_main_window_outside_every_screen_does_not_fit() {
+        let lost = PxRect { x: 5120.0, y: 422.0, w: 1200.0, h: 820.0 };
+        assert!(!frame_fits(lost, &three_screens(), MAIN_FRAME_SLACK));
+    }
+
+    #[test]
+    fn a_main_window_on_any_screen_fits() {
+        let screens = three_screens();
+        for frame in [
+            PxRect { x: 680.0, y: 300.0, w: 1200.0, h: 820.0 },
+            PxRect { x: 2700.0, y: 200.0, w: 1200.0, h: 820.0 },
+            PxRect { x: -1500.0, y: 250.0, w: 1200.0, h: 820.0 },
+            // Filling the largest work area, and hanging partly off the right edge.
+            PxRect { x: 0.0, y: 30.0, w: 2560.0, h: 1410.0 },
+            PxRect { x: 3800.0, y: 200.0, w: 1200.0, h: 820.0 },
+        ] {
+            assert!(frame_fits(frame, &screens, MAIN_FRAME_SLACK), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn a_maximized_windows_window_fits_within_the_slack() {
+        // Windows reports the content of a maximized window up to a few pixels past the work area.
+        let maximized = PxRect { x: -8.0, y: -8.0, w: 1928.0, h: 1040.0 };
+        assert!(frame_fits(maximized, &[WIN_WORK], MAIN_FRAME_SLACK));
+        let doubled = PxRect { x: 0.0, y: 0.0, w: 2400.0, h: 1640.0 };
+        assert!(!frame_fits(doubled, &[WIN_WORK], MAIN_FRAME_SLACK));
+    }
+
+    #[test]
+    fn a_reset_main_window_is_centred_in_the_work_area() {
+        let work = three_screens()[0];
+        assert_eq!(centred_origin((1200.0, 820.0), work), (680.0, 325.0));
+        // Larger than the work area: top-left corner.
+        let small = PxRect { x: 0.0, y: 25.0, w: 1024.0, h: 743.0 };
+        assert_eq!(centred_origin((1200.0, 820.0), small), (0.0, 25.0));
     }
 
     #[test]
